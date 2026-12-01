@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { getSession, getAuthenticatedEmployee } from "@/lib/auth";
 import { db } from "@/lib/db";
-import { executeHostDecision } from "@/lib/host-decision";
+import { logAudit } from "@/lib/audit";
+import { checkAndExpireVisit } from "@/lib/visit-lifecycle";
 
 // POST /api/host/requests/[id]/deny
 export async function POST(
@@ -24,7 +25,7 @@ export async function POST(
 
     const visit = await db.visitRequest.findUnique({
       where: { id: params.id },
-      select: { id: true, hostId: true },
+      include: { host: true },
     });
 
     if (!visit) {
@@ -39,26 +40,49 @@ export async function POST(
       );
     }
 
-    const result = await executeHostDecision({
-      visitId: visit.id,
-      decision: "DENY",
-      actorUserId: session.userId,
-      actorName: employee.name,
-      actorEmail: employee.email,
-      source: "WEB",
+    const currentStatus = await checkAndExpireVisit({
+      id: visit.id,
+      visitorId: visit.visitorId,
+      status: visit.status,
+      expiresAt: visit.expiresAt,
+      otpExpiresAt: visit.otpExpiresAt,
     });
 
-    if (!result.ok) {
+    if (currentStatus === "EXPIRED") {
       return NextResponse.json(
-        { error: result.error, status: result.status },
-        { status: result.httpStatus }
+        { error: "This visit request has expired." },
+        { status: 400 }
       );
     }
 
+    if (currentStatus !== "WAITING_HOST") {
+      return NextResponse.json(
+        { error: `Request cannot be denied (current status: ${currentStatus}).` },
+        { status: 400 }
+      );
+    }
+
+    await db.visitRequest.update({
+      where: { id: visit.id },
+      data: {
+        status: "DENIED",
+      },
+    });
+
+    await logAudit({
+      visitRequestId: visit.id,
+      visitorId: visit.visitorId,
+      actorUserId: session.userId,
+      actorName: employee.name,
+      action: "STATUS_DENIED_BY_EMPLOYEE",
+      actorType: "EMPLOYEE",
+      details: `Host employee ${employee.name} (${employee.email}) denied visitor entry.`,
+    });
+
     return NextResponse.json({
       success: true,
-      status: result.status,
-      message: result.message,
+      status: "DENIED",
+      message: "Visitor request denied.",
     });
   } catch (error) {
     console.error("Host deny error:", error);
